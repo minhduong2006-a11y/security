@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"time"
 
@@ -80,7 +81,9 @@ func generateJWT(user User) (string, error) {
 	}
 
 	// Chỉ đăng ký Session sau khi ký JWT thành công.
-	registerSession(jti, user.UserID, expiresAt)
+	if err := registerSession(jti, user.UserID, expiresAt); err != nil {
+		return "", fmt.Errorf("register session: %w", err)
+	}
 
 	return tokenString, nil
 }

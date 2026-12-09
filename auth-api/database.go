@@ -141,6 +141,39 @@ func initCredentialDatabase() error {
 		return fmt.Errorf("create OAuth identity index: %w", err)
 	}
 
+	// Lưu trạng thái session/JWT ID (jti) bền vững qua các lần restart.
+	_, err = db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS sessions (
+			jti TEXT PRIMARY KEY NOT NULL,
+			user_id TEXT NOT NULL,
+			expires_at INTEGER NOT NULL,
+			revoked_at INTEGER,
+			created_at INTEGER NOT NULL
+		)
+	`)
+	if err != nil {
+		db.Close()
+		return fmt.Errorf("create sessions table: %w", err)
+	}
+
+	_, err = db.ExecContext(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_sessions_user
+		ON sessions(user_id)
+	`)
+	if err != nil {
+		db.Close()
+		return fmt.Errorf("create session user index: %w", err)
+	}
+
+	_, err = db.ExecContext(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_sessions_expiry
+		ON sessions(expires_at)
+	`)
+	if err != nil {
+		db.Close()
+		return fmt.Errorf("create session expiry index: %w", err)
+	}
+
 	credentialDB = db
 
 	return nil

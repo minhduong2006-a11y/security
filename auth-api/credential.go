@@ -135,12 +135,12 @@ func encryptCredential(
 	return base64.StdEncoding.EncodeToString(combined), nil
 }
 
-func decryptCredential(
-	credentialID string,
-	siteID string,
+// decryptCredentialWithAAD giải mã ciphertext bằng đúng AAD được truyền vào.
+// Hàm này được dùng cho định dạng hiện tại và định dạng legacy.
+func decryptCredentialWithAAD(
 	encoded string,
+	aad []byte,
 ) (credentialSecret, error) {
-
 	var secret credentialSecret
 
 	key, err := credentialEncryptionKey()
@@ -150,41 +150,211 @@ func decryptCredential(
 
 	combined, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
-		return secret, err
+		return secret, fmt.Errorf("decode encrypted credential: %w", err)
 	}
 
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return secret, err
+		return secret, fmt.Errorf("create AES cipher: %w", err)
 	}
 
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return secret, err
+		return secret, fmt.Errorf("create AES-GCM: %w", err)
 	}
 
-	if len(combined) < gcm.NonceSize() {
-		return secret, fmt.Errorf("invalid encrypted credential")
+	if len(combined) < gcm.NonceSize()+gcm.Overhead() {
+		return secret, fmt.Errorf("invalid encrypted credential: payload is too short")
 	}
 
 	nonce := combined[:gcm.NonceSize()]
 	ciphertext := combined[gcm.NonceSize():]
 
-	plaintext, err := gcm.Open(
-		nil,
-		nonce,
-		ciphertext,
-		credentialAAD(credentialID, siteID),
-	)
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, aad)
 	if err != nil {
-		return secret, fmt.Errorf("cannot decrypt credential: %w", err)
+		return secret, fmt.Errorf("AES-GCM authentication failed: %w", err)
 	}
 
 	if err := json.Unmarshal(plaintext, &secret); err != nil {
-		return secret, err
+		return secret, fmt.Errorf("decode credential plaintext: %w", err)
 	}
 
 	return secret, nil
+}
+
+// Định dạng hiện tại ràng buộc ciphertext với cả credential ID và site ID.
+func decryptCredential(
+	credentialID string,
+	siteID string,
+	encoded string,
+) (credentialSecret, error) {
+	return decryptCredentialWithAAD(
+		encoded,
+		credentialAAD(credentialID, siteID),
+	)
+}
+
+// Định dạng legacy trong phiên bản trước chỉ dùng siteID làm AAD.
+// Hàm này chỉ được dùng trong migration, không dùng để tạo credential mới.
+func decryptLegacySiteAADCredential(
+	siteID string,
+	encoded string,
+) (credentialSecret, error) {
+	return decryptCredentialWithAAD(encoded, []byte(siteID))
+}
+
+// migrateLegacyCredentialAAD chuyển các credential được mã hóa bởi phiên bản
+// cũ (AAD = siteID) sang định dạng hiện tại (AAD = credentialID + NUL + siteID).
+// Hàm idempotent: credential đã ở định dạng hiện tại sẽ được bỏ qua.
+func migrateLegacyCredentialAAD() (int, error) {
+	if credentialDB == nil {
+		return 0, fmt.Errorf("credential database is not initialized")
+	}
+
+	type storedCredential struct {
+		credentialID  string
+		siteID        string
+		encryptedData string
+	}
+	type credentialUpdate struct {
+		storedCredential
+		newEncryptedData string
+	}
+
+	rows, err := credentialDB.Query(`
+		SELECT credential_id, site_id, encrypted_value
+		FROM credentials
+		ORDER BY created_at, credential_id
+	`)
+	if err != nil {
+		return 0, fmt.Errorf("read credentials for AAD migration: %w", err)
+	}
+
+	stored := make([]storedCredential, 0)
+	for rows.Next() {
+		var item storedCredential
+		if err := rows.Scan(&item.credentialID, &item.siteID, &item.encryptedData); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan credential for AAD migration: %w", err)
+		}
+		stored = append(stored, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("iterate credentials for AAD migration: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("close credential migration query: %w", err)
+	}
+
+	updates := make([]credentialUpdate, 0)
+	for _, item := range stored {
+		// Credential dùng AAD hiện tại không cần thay đổi.
+		if _, currentErr := decryptCredential(
+			item.credentialID,
+			item.siteID,
+			item.encryptedData,
+		); currentErr == nil {
+			continue
+		} else {
+			// Thử đúng định dạng legacy đã được dùng ở phiên bản trước.
+			legacySecret, legacyErr := decryptLegacySiteAADCredential(
+				item.siteID,
+				item.encryptedData,
+			)
+			if legacyErr != nil {
+				// Không ghi plaintext/ciphertext vào log và không sửa bản ghi này.
+				log.Printf(
+					"Credential AAD migration skipped: site_id=%q credential_id=%q legacy_error=%v",
+					item.siteID,
+					item.credentialID,
+					legacyErr,
+				)
+				continue
+			}
+
+			newEncrypted, encryptErr := encryptCredential(
+				item.credentialID,
+				item.siteID,
+				legacySecret,
+			)
+			if encryptErr != nil {
+				return 0, fmt.Errorf(
+					"re-encrypt legacy credential %q: %w",
+					item.credentialID,
+					encryptErr,
+				)
+			}
+
+			updates = append(updates, credentialUpdate{
+				storedCredential: item,
+				newEncryptedData: newEncrypted,
+			})
+		}
+	}
+
+	if len(updates) == 0 {
+		return 0, nil
+	}
+
+	tx, err := credentialDB.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("begin credential AAD migration: %w", err)
+	}
+	defer tx.Rollback()
+
+	updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, item := range updates {
+		result, err := tx.Exec(`
+			UPDATE credentials
+			SET encrypted_value = ?, updated_at = ?
+			WHERE credential_id = ?
+			  AND site_id = ?
+			  AND encrypted_value = ?
+		`,
+			item.newEncryptedData,
+			updatedAt,
+			item.credentialID,
+			item.siteID,
+			item.encryptedData,
+		)
+		if err != nil {
+			return 0, fmt.Errorf(
+				"update legacy credential %q: %w",
+				item.credentialID,
+				err,
+			)
+		}
+
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf(
+				"check migrated credential %q: %w",
+				item.credentialID,
+				err,
+			)
+		}
+		if rowsAffected != 1 {
+			return 0, fmt.Errorf(
+				"credential %q changed during AAD migration; no migration was committed",
+				item.credentialID,
+			)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit credential AAD migration: %w", err)
+	}
+
+	for _, item := range updates {
+		log.Printf(
+			"Migrated legacy credential AAD: site_id=%q credential_id=%q",
+			item.siteID,
+			item.credentialID,
+		)
+	}
+
+	return len(updates), nil
 }
 
 func siteExists(siteID string) bool {
@@ -759,6 +929,7 @@ func internalCredentialHandler(
 		SiteID:      siteID,
 		Credentials: make([]CredentialInjectItem, 0),
 	}
+	decryptionFailed := false
 
 	for rows.Next() {
 		var (
@@ -793,14 +964,18 @@ func internalCredentialHandler(
 				err,
 			)
 
-			// Fail closed.
-			http.Error(
-				w,
-				"credential unavailable",
-				http.StatusInternalServerError,
-			)
-			return
+			// Tiếp tục kiểm tra các bản ghi còn lại để chẩn đoán đầy đủ.
+			// Credential lỗi không được thêm vào response.
+			decryptionFailed = true
+			continue
 		}
+
+		log.Printf(
+			"Credential decryption successful: site_id=%q credential_id=%q",
+			siteID,
+			credentialID,
+		)
+
 		item := CredentialInjectItem{
 			CredentialID:   credentialID,
 			CredentialType: credentialType,
@@ -836,6 +1011,17 @@ func internalCredentialHandler(
 
 	if err := rows.Err(); err != nil {
 		http.Error(w, "credential query failed", http.StatusInternalServerError)
+		return
+	}
+
+	// Fail closed: nếu bất kỳ credential nào lỗi, không trả các credential
+	// đã giải mã thành công trước đó về cho caller.
+	if decryptionFailed {
+		http.Error(
+			w,
+			"credential unavailable",
+			http.StatusInternalServerError,
+		)
 		return
 	}
 

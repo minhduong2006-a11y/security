@@ -149,3 +149,71 @@ func findOrCreateOAuthIdentity(
 
 	return user, nil
 }
+
+// Nạp lại các tài khoản OAuth từ SQLite vào users map khi Auth API khởi động.
+// RBAC hiện tra cứu user trong users map, vì vậy chỉ lưu identity trong DB là chưa đủ.
+func loadOAuthUsers() (int, error) {
+	if credentialDB == nil {
+		return 0, fmt.Errorf("credential database is not initialized")
+	}
+
+	if _, exists := roles["role_user"]; !exists {
+		return 0, fmt.Errorf("default user role not found")
+	}
+
+	rows, err := credentialDB.Query(`
+		SELECT user_id, username
+		FROM oauth_identities
+		ORDER BY created_at, username
+	`)
+	if err != nil {
+		return 0, fmt.Errorf("query OAuth identities: %w", err)
+	}
+	defer rows.Close()
+
+	loaded := make([]User, 0)
+	for rows.Next() {
+		var userID, username string
+		if err := rows.Scan(&userID, &username); err != nil {
+			return 0, fmt.Errorf("read OAuth identity: %w", err)
+		}
+
+		userID = strings.TrimSpace(userID)
+		username = strings.TrimSpace(username)
+		if userID == "" || username == "" {
+			return 0, fmt.Errorf("OAuth identity contains an empty user ID or username")
+		}
+
+		loaded = append(loaded, User{
+			UserID:   userID,
+			Username: username,
+			RoleID:   "role_user",
+			Status:   "active",
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("iterate OAuth identities: %w", err)
+	}
+
+	usersMutex.Lock()
+	defer usersMutex.Unlock()
+
+	if users == nil {
+		users = make(map[string]User)
+	}
+
+	// Kiểm tra xung đột trước để không nạp dở dang một phần danh sách.
+	for _, user := range loaded {
+		if existing, exists := users[user.Username]; exists && existing.UserID != user.UserID {
+			return 0, fmt.Errorf("OAuth username conflicts with an existing user: %q", user.Username)
+		}
+	}
+
+	for _, user := range loaded {
+		if _, exists := users[user.Username]; !exists {
+			users[user.Username] = user
+		}
+	}
+
+	return len(loaded), nil
+}

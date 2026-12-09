@@ -104,7 +104,7 @@ func newOAuthRandomValue() (string, error) {
 }
 
 func googleCookieSecure() bool {
-	return strings.EqualFold(os.Getenv("COOKIE_SECURE"), "true")
+	return cookieSecureEnabled()
 }
 
 func setGoogleFlowCookie(

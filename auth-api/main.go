@@ -48,8 +48,9 @@ const (
 )
 
 type LoginPageData struct {
-	ReturnTo string
-	Error    string
+	ReturnTo  string
+	Error     string
+	CSRFToken string
 }
 
 const loginPageHTML = `<!DOCTYPE html>
@@ -156,12 +157,19 @@ const loginPageHTML = `<!DOCTYPE html>
             <input type="hidden"
                 name="return_to"
                 value="{{.ReturnTo}}">
+            <input type="hidden"
+                name="csrf_token"
+                value="{{.CSRFToken}}">
 
             <button type="submit">Đăng nhập</button>
         </form>
 		<a class="oauth-login"
    			href="/api/v1/auth/google?return_to={{.ReturnTo}}">
     		Đăng nhập bằng Google
+		</a>
+		<a class="oauth-login"
+			href="/api/v1/auth/github?return_to={{.ReturnTo}}">
+		Đăng nhập bằng GitHub
 		</a>
     </main>
 </body>
@@ -185,13 +193,23 @@ func renderLoginPage(
 	returnTo string,
 	errorMessage string,
 ) {
+	csrfToken, err := newCSRFToken()
+	if err != nil {
+		log.Printf("create login CSRF token: %v", err)
+		http.Error(w, "could not initialize secure login form", http.StatusInternalServerError)
+		return
+	}
+	setCSRFTokenCookie(w, csrfToken)
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	w.WriteHeader(status)
 
-	err := loginTemplate.Execute(w, LoginPageData{
-		ReturnTo: returnTo,
-		Error:    errorMessage,
+	err = loginTemplate.Execute(w, LoginPageData{
+		ReturnTo:  returnTo,
+		Error:     errorMessage,
+		CSRFToken: csrfToken,
 	})
 
 	if err != nil {
@@ -242,10 +260,7 @@ func proxyBaseURL() string {
 
 // Đưa JWT vào Cookie thay vì yêu cầu JavaScript tự lưu token.
 func setAuthCookie(w http.ResponseWriter, token string) {
-	secure := strings.EqualFold(
-		os.Getenv("COOKIE_SECURE"),
-		"true",
-	)
+	secure := cookieSecureEnabled()
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     authCookieName,
@@ -293,6 +308,15 @@ func loginUIHandler(w http.ResponseWriter, r *http.Request) {
 			)
 			return
 		}
+		if !validCSRFRequest(r, r.FormValue("csrf_token")) {
+			renderLoginPage(
+				w,
+				http.StatusForbidden,
+				safeReturnPath(r.FormValue("return_to")),
+				"Yêu cầu không hợp lệ hoặc đã hết hạn. Vui lòng tải lại trang đăng nhập.",
+			)
+			return
+		}
 
 		username := strings.TrimSpace(
 			r.FormValue("username"),
@@ -303,9 +327,22 @@ func loginUIHandler(w http.ResponseWriter, r *http.Request) {
 			r.FormValue("return_to"),
 		)
 
+		clientIP := loginClientIP(r)
+		if retryAfter := loginRateLimitRetry(clientIP, username); retryAfter > 0 {
+			setLoginRetryAfter(w, retryAfter)
+			renderLoginPage(
+				w,
+				http.StatusTooManyRequests,
+				returnTo,
+				"Bạn đã đăng nhập sai quá nhiều lần. Vui lòng thử lại sau.",
+			)
+			return
+		}
+
 		user, ok := authenticateUser(username, password)
 
 		if !ok {
+			recordLoginFailure(clientIP, username)
 			renderLoginPage(
 				w,
 				http.StatusUnauthorized,
@@ -314,6 +351,7 @@ func loginUIHandler(w http.ResponseWriter, r *http.Request) {
 			)
 			return
 		}
+		clearLoginFailures(clientIP, username)
 
 		token, err := generateJWT(*user)
 
@@ -365,20 +403,37 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+	defer r.Body.Close()
+
 	var req LoginRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error": "invalid JSON",
 		})
 		return
 	}
+
+	clientIP := loginClientIP(r)
+	if retryAfter := loginRateLimitRetry(clientIP, req.Username); retryAfter > 0 {
+		setLoginRetryAfter(w, retryAfter)
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{
+			"error": "too many login attempts; try again later",
+		})
+		return
+	}
+
 	user, ok := authenticateUser(req.Username, req.Password)
 	if !ok {
+		recordLoginFailure(clientIP, req.Username)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{
 			"error": "invalid username or password",
 		})
 		return
 	}
+	clearLoginFailures(clientIP, req.Username)
 	token, err := generateJWT(*user)
 	if err != nil {
 		log.Printf("generate JWT: %v", err)
@@ -424,10 +479,7 @@ func getRequestToken(r *http.Request) string {
 }
 
 func clearAuthCookie(w http.ResponseWriter) {
-	secure := strings.EqualFold(
-		os.Getenv("COOKIE_SECURE"),
-		"true",
-	)
+	secure := cookieSecureEnabled()
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     authCookieName,
@@ -466,8 +518,19 @@ func logoutAPIHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Bearer-token clients are not using ambient browser credentials.
+	// Cookie-authenticated browser requests must present the CSRF header.
+	if bearerToken(r) == "" {
+		if _, err := r.Cookie(authCookieName); err == nil &&
+			!validCSRFRequest(r, r.Header.Get("X-CSRF-Token")) {
+			http.Error(w, "CSRF validation failed", http.StatusForbidden)
+			return
+		}
+	}
+
 	logoutCurrentSession(r)
 	clearAuthCookie(w)
+	clearCSRFTokenCookie(w)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"logged_out": true,
@@ -478,6 +541,12 @@ func logoutAPIHandler(w http.ResponseWriter, r *http.Request) {
 func logoutUIHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		csrfToken, err := newCSRFToken()
+		if err != nil {
+			http.Error(w, "could not initialize secure logout form", http.StatusInternalServerError)
+			return
+		}
+		setCSRFTokenCookie(w, csrfToken)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 
@@ -519,6 +588,7 @@ button {
 	<h2>Đăng xuất</h2>
 	<p>Bạn có chắc chắn muốn đăng xuất?</p>
 	<form method="POST" action="/logout">
+		<input type="hidden" name="csrf_token" value="` + template.HTMLEscapeString(csrfToken) + `">
 		<button type="submit">Đăng xuất</button>
 	</form>
 </div>
@@ -526,8 +596,16 @@ button {
 </html>`))
 
 	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+		defer r.Body.Close()
+		if err := r.ParseForm(); err != nil ||
+			!validCSRFRequest(r, r.FormValue("csrf_token")) {
+			http.Error(w, "CSRF validation failed", http.StatusForbidden)
+			return
+		}
 		logoutCurrentSession(r)
 		clearAuthCookie(w)
+		clearCSRFTokenCookie(w)
 
 		http.Redirect(
 			w,
@@ -663,6 +741,23 @@ func main() {
 		log.Fatalf("initialize credential database: %v", err)
 	}
 	log.Println("Credential database initialized successfully")
+
+	loadedOAuthUsers, err := loadOAuthUsers()
+	if err != nil {
+		log.Fatalf("load OAuth users: %v", err)
+	}
+	log.Printf("Restored %d OAuth user(s) from SQLite", loadedOAuthUsers)
+
+	migratedCredentials, err := migrateLegacyCredentialAAD()
+	if err != nil {
+		log.Fatalf("migrate legacy credential AAD: %v", err)
+	}
+	if migratedCredentials > 0 {
+		log.Printf(
+			"Successfully migrated %d legacy credential(s) to credential-bound AES-GCM AAD",
+			migratedCredentials,
+		)
+	}
 	http.HandleFunc("/health", healthHandler)
 	http.HandleFunc("/login", loginUIHandler)
 	http.HandleFunc("/logout", logoutUIHandler)
@@ -677,6 +772,14 @@ func main() {
 	http.HandleFunc(
 		"/api/v1/auth/google/callback",
 		googleCallbackHandler,
+	)
+	http.HandleFunc(
+		"/api/v1/auth/github",
+		githubLoginHandler,
+	)
+	http.HandleFunc(
+		"/api/v1/auth/github/callback",
+		githubCallbackHandler,
 	)
 	http.HandleFunc(
 		"/api/v1/admin/credentials",
