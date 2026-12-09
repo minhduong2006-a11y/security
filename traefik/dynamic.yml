@@ -1,0 +1,47 @@
+http:
+  routers:
+    google-router:
+      rule: "PathPrefix(`/google`)"
+      entryPoints:
+        - web
+      middlewares:
+        - auth-google
+      service: credential-test-backend
+
+    youtube-router:
+      rule: "PathPrefix(`/youtube`)"
+      entryPoints:
+        - web
+      middlewares:
+        - auth-youtube
+      service: demo-backend
+
+  middlewares:
+    auth-google:
+      plugin:
+        module3auth:
+          siteID: "site_google"
+          authAPIURL: "http://auth-api:8081"
+          loginURL: "http://localhost:8081/login"
+          tokenCookieName: "proxy_token"
+          timeoutSeconds: 3
+
+    auth-youtube:
+      plugin:
+        module3auth:
+          siteID: "site_youtube"
+          authAPIURL: "http://auth-api:8081"
+          loginURL: "http://localhost:8081/login"
+          tokenCookieName: "proxy_token"
+          timeoutSeconds: 3
+
+  services:
+    credential-test-backend:
+      loadBalancer:
+        servers:
+          - url: "http://credential-test-backend:8080"
+
+    demo-backend:
+      loadBalancer:
+        servers:
+          - url: "http://whoami:80"

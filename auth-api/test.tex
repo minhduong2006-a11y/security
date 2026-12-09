@@ -1,0 +1,42 @@
+///Restart auth-api
+$env:JWT_SECRET = "dev-only-secret-key-change-before-deployment-123456"
+go run .
+
+///Login user:
+$body = @{
+    username = "admin"
+    password = "123456"
+} | ConvertTo-Json
+
+$response = Invoke-RestMethod `
+    -Uri "http://localhost:8081/api/v1/auth/login" `
+    -Method Post `
+    -ContentType "application/json" `
+    -Body $body
+$response | Select-Object token_type, expires_in
+
+///Xác minh JWT:
+$headers = @{
+    Authorization = "Bearer $($response.access_token)"
+}
+
+Invoke-RestMethod `
+    -Uri "http://localhost:8081/api/v1/auth/verify" `
+    -Method Get `
+    -Headers $headers
+
+/// Xác minh Google
+Invoke-RestMethod `
+    -Uri "http://localhost:8081/api/v1/auth/check-access?site_id=site_google" `
+    -Method Get `
+    -Headers $headers
+
+/// User kh đc phép vào Youtube
+try {
+    Invoke-RestMethod `
+        -Uri "http://localhost:8081/api/v1/auth/check-access?site_id=site_youtube" `
+        -Method Get `
+        -Headers $headers
+} catch {
+    Write-Host "HTTP status:" ([int]$_.Exception.Response.StatusCode)
+}

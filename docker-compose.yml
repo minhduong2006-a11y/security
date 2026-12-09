@@ -1,0 +1,77 @@
+services:
+  auth-api:
+    build:
+      context: ./auth-api
+    container_name: module3-auth-api
+    environment:
+      JWT_SECRET: "${JWT_SECRET}"
+      CREDENTIAL_ENCRYPTION_KEY: "${CREDENTIAL_ENCRYPTION_KEY}"
+      INTERNAL_SERVICE_TOKEN: "${INTERNAL_SERVICE_TOKEN}"
+      PROXY_BASE_URL: "http://localhost:8080"
+      COOKIE_SECURE: "false"
+      DATABASE_PATH: "/data/module3.db"
+      GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID}"
+      GOOGLE_CLIENT_SECRET: "${GOOGLE_CLIENT_SECRET}"
+      GOOGLE_REDIRECT_URL: "${GOOGLE_REDIRECT_URL}"
+      GITHUB_CLIENT_ID: "${GITHUB_CLIENT_ID}"
+      GITHUB_CLIENT_SECRET: "${GITHUB_CLIENT_SECRET}"
+      GITHUB_REDIRECT_URL: "${GITHUB_REDIRECT_URL}"
+    volumes:
+      - module3-auth-data:/data
+    ports:
+      - "127.0.0.1:8081:8081"
+    networks:
+      - module3-network
+    restart: unless-stopped
+
+  traefik:
+    image: traefik:v3.2
+    container_name: module3-traefik
+    environment:
+      INTERNAL_SERVICE_TOKEN: "${INTERNAL_SERVICE_TOKEN}"
+    working_dir: /
+    command:
+      - "--configFile=/etc/traefik/traefik.yml"
+    ports:
+      - "8080:80" 
+      - "127.0.0.1:8082:8080"
+    volumes:
+      - "./traefik/traefik.yml:/etc/traefik/traefik.yml:ro"
+      - "./traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro"
+      - "./traefik-auth-plugin:/plugins-local/src/github.com/example/module3-security/traefik-auth-plugin:ro"
+    depends_on:
+      - auth-api
+      - whoami
+      - credential-test-backend
+    networks:
+      - module3-network
+    restart: unless-stopped
+
+
+  whoami:
+    image: traefik/whoami:v1.10.3
+    container_name: module3-test-backend
+    networks:
+      - module3-network
+    restart: unless-stopped
+
+  credential-test-backend:
+    build:
+      context: ./credential-test-backend
+    container_name: module3-credential-test-backend
+    environment:
+      TEST_BASIC_USERNAME: "demo-site-user"
+      TEST_BASIC_PASSWORD: "demo-site-password"
+      TEST_API_KEY: "demo-api-key-123"
+      TEST_SESSION_COOKIE_VALUE: "demo-session-value-456"
+    networks:
+      - module3-network
+    restart: unless-stopped
+
+networks:
+  module3-network:
+    driver: bridge
+
+volumes:
+  module3-auth-data:
+    name: module3-auth-data

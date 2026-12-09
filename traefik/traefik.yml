@@ -1,0 +1,28 @@
+
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+entryPoints:
+  web:
+    address: ":80"
+
+api:
+  dashboard: true
+  insecure: true
+
+providers:
+  file:
+    filename: "/etc/traefik/dynamic.yml"
+    watch: true
+
+experimental:
+  localPlugins:
+    module3auth:
+      moduleName: "github.com/example/module3-security/traefik-auth-plugin"
+
+log:
+  level: DEBUG
+
+accessLog:
+  format: json

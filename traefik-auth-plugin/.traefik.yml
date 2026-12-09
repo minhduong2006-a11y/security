@@ -1,0 +1,10 @@
+displayName: "Module 3 Security Auth"
+type: middleware
+import: github.com/example/module3-security/traefik-auth-plugin
+summary: "JWT authentication and site-level RBAC middleware"
+testData:
+  siteID: "site_google"
+  authAPIURL: "http://localhost:8081"
+  loginURL: "http://localhost:3000/login"
+  tokenCookieName: "proxy_token"
+  timeoutSeconds: 3
